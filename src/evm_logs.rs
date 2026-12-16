@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
@@ -125,8 +125,9 @@ impl LogDecoderRegistry {
     }
 }
 
-/// Build the JSON-RPC `eth_subscribe("logs", ...)` request for a filter spec.
-pub fn logs_subscription(id: u64, filter: &LogFilterSpec) -> Value {
+/// Build the JSON object used by both `eth_subscribe("logs", ...)` and
+/// `eth_getLogs` from a decoder filter spec.
+pub fn logs_filter_json(filter: &LogFilterSpec) -> Value {
     let address = if filter.addresses.len() == 1 {
         json!(filter.addresses[0])
     } else {
@@ -139,16 +140,18 @@ pub fn logs_subscription(id: u64, filter: &LogFilterSpec) -> Value {
     };
 
     json!({
+        "address": address,
+        "topics": topics
+    })
+}
+
+/// Build the JSON-RPC `eth_subscribe("logs", ...)` request for a filter spec.
+pub fn logs_subscription(id: u64, filter: &LogFilterSpec) -> Value {
+    json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "eth_subscribe",
-        "params": [
-            "logs",
-            {
-                "address": address,
-                "topics": topics
-            }
-        ]
+        "params": ["logs", logs_filter_json(filter)]
     })
 }
 
@@ -166,8 +169,69 @@ pub struct LogNewTokenEvent {
     pub transaction_hash: String,
     pub log_index: u64,
     pub removed: bool,
+    /// Process-local monotonic arrival timestamp for single-clock benchmarks.
+    /// Not written to JSONL logs.
+    #[serde(skip)]
+    pub observed_instant: Option<Instant>,
     #[serde(flatten)]
     pub info: NewTokenInfo,
+}
+
+/// Parse a raw EVM log object and decode it through the configured registry.
+///
+/// The returned event keeps the launchpad id in `launchpad` and uses
+/// `{launchpad}:{source_suffix}` as its source label. Callers can therefore
+/// feed the same decoder from WebSocket subscriptions (`logs`) and block scans
+/// (`scan`) while preserving identical event identity and token metadata.
+pub fn decode_log_event(
+    registry: &LogDecoderRegistry,
+    log: &Value,
+    source_suffix: &str,
+) -> Result<Option<LogNewTokenEvent>> {
+    let observed_instant = Instant::now();
+    let (received_at_ms, received_at) = now_utc();
+
+    let transaction_hash = log
+        .get("transactionHash")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .context("EVM log is missing transactionHash")?;
+    let block_number = log
+        .get("blockNumber")
+        .and_then(Value::as_str)
+        .and_then(|value| parse_quantity(value).ok())
+        .context("EVM log has invalid blockNumber")?;
+    let log_index = log
+        .get("logIndex")
+        .and_then(Value::as_str)
+        .and_then(|value| parse_quantity(value).ok())
+        .context("EVM log has invalid logIndex")?;
+    let block_hash = log
+        .get("blockHash")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let removed = log.get("removed").and_then(Value::as_bool).unwrap_or(false);
+
+    let Some((launchpad, decoded)) = registry.decode(log)? else {
+        return Ok(None);
+    };
+
+    Ok(Some(LogNewTokenEvent {
+        received_at_ms,
+        received_at,
+        source: format!("{launchpad}:{source_suffix}"),
+        launchpad,
+        event: "new_token".to_owned(),
+        pending: false,
+        block_number,
+        block_hash,
+        transaction_hash,
+        log_index,
+        removed,
+        observed_instant: Some(observed_instant),
+        info: decoded.info,
+    }))
 }
 
 fn parse_quantity(raw: &str) -> Result<u64> {
@@ -239,6 +303,7 @@ pub async fn run_evm_logs_ws(
     proxy_url: Option<String>,
     registry: Arc<LogDecoderRegistry>,
     tx: mpsc::UnboundedSender<LogNewTokenEvent>,
+    mut ready: Option<oneshot::Sender<()>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     if registry.is_empty() {
@@ -331,6 +396,9 @@ pub async fn run_evm_logs_ws(
 
                             if root.get("id").is_some() && root.get("result").is_some() {
                                 info!(result = %root["result"], "eth_subscribe(logs) accepted");
+                                if let Some(ready) = ready.take() {
+                                    let _ = ready.send(());
+                                }
                                 backoff = Duration::from_millis(500);
                                 continue;
                             }
@@ -343,61 +411,17 @@ pub async fn run_evm_logs_ws(
                                     continue;
                                 }
 
-                                let Some(transaction_hash) = result
-                                    .get("transactionHash")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_ascii_lowercase)
-                                else {
-                                    warn!("EVM log notification is missing transactionHash");
-                                    continue;
-                                };
-                                let Some(block_number) = result
-                                    .get("blockNumber")
-                                    .and_then(Value::as_str)
-                                    .and_then(|value| parse_quantity(value).ok())
-                                else {
-                                    warn!(tx_hash = %transaction_hash, "EVM log notification has invalid blockNumber");
-                                    continue;
-                                };
-                                let Some(log_index) = result
-                                    .get("logIndex")
-                                    .and_then(Value::as_str)
-                                    .and_then(|value| parse_quantity(value).ok())
-                                else {
-                                    warn!(tx_hash = %transaction_hash, "EVM log notification has invalid logIndex");
-                                    continue;
-                                };
-                                let block_hash = result
-                                    .get("blockHash")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                let removed = result
-                                    .get("removed")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-
-                                let (received_at_ms, received_at) = now_utc();
-                                match registry.decode(result) {
-                                    Ok(Some((launchpad, decoded))) => {
-                                        let event = LogNewTokenEvent {
-                                            received_at_ms,
-                                            received_at,
-                                            source: format!("{launchpad}:logs"),
-                                            launchpad,
-                                            event: "new_token".to_owned(),
-                                            pending: false,
-                                            block_number,
-                                            block_hash,
-                                            transaction_hash,
-                                            log_index,
-                                            removed,
-                                            info: decoded.info,
-                                        };
+                                match decode_log_event(&registry, result, "logs") {
+                                    Ok(Some(event)) => {
                                         if seen.len() > 200_000 {
                                             seen.clear();
                                         }
-                                        if seen.insert((event.transaction_hash.clone(), event.log_index, event.removed))
+                                        if seen
+                                            .insert((
+                                                event.transaction_hash.clone(),
+                                                event.log_index,
+                                                event.removed,
+                                            ))
                                             && tx.send(event).is_err()
                                         {
                                             return Ok(());
@@ -407,8 +431,7 @@ pub async fn run_evm_logs_ws(
                                     Err(err) => {
                                         warn!(
                                             error = %err,
-                                            tx_hash = %transaction_hash,
-                                            "failed to decode EVM log transaction"
+                                            "failed to decode EVM log notification"
                                         );
                                     }
                                 }
@@ -473,6 +496,7 @@ pub async fn run_logs_logger(
         proxy_url,
         registry,
         msg_tx,
+        None,
         shutdown_rx,
     ));
 
@@ -622,5 +646,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn decode_log_event_sets_source_suffix_and_hides_monotonic_instant() {
+        let registry = LogDecoderRegistry::new(vec![Arc::new(TestDecoder)]);
+        let log = json!({
+            "address": "0xabc",
+            "transactionHash": "0xABCD",
+            "blockNumber": "0x10",
+            "logIndex": "0x2",
+            "blockHash": "0xbb",
+            "removed": false,
+        });
+
+        let event = decode_log_event(&registry, &log, "scan")
+            .unwrap()
+            .expect("test decoder should decode the log");
+        assert_eq!(event.source, "test:scan");
+        assert_eq!(event.block_number, 16);
+        assert_eq!(event.log_index, 2);
+        assert_eq!(event.transaction_hash, "0xabcd");
+        assert!(event.observed_instant.is_some());
+
+        let value = serde_json::to_value(&event).unwrap();
+        assert!(value.get("observed_instant").is_none());
     }
 }

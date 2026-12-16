@@ -10,6 +10,7 @@
 - **GMGN 战壕 WebSocket 新币订阅**：支持 `wss://ws.gmgn.ai/trs_ws`（`trenches_delta` / `trs_delta`），先拉取 `trenches_rank` 快照拿到 `filter_id`、`version` 与初始代币，再按 `new_creation` 实时增量订阅并输出去重后的新币信息。
 - **实时测速 + 自包含 CSP 安全 HTML 报告**：一键输出 `OKX/GMGN − 各节点`、`OKX createTime − 各节点` 与 `节点 B − 节点 A` 延迟矩阵，支持导出 JSON 摘要与零外部 CDN、零 `<script>`、零 `on*=` 的离线静态 HTML 报告（内联 CSS + 内联 SVG 水平条形图 + 节点状态/RTT/覆盖率表 + 逐代币到达时间矩阵），且自动将代理 IP 掩码为 `/24`（不暴露凭据与端口）。
 - **HTTP CONNECT 代理支持**：通过 `--proxy http://host:port`（或 `SPEEDTRENCH_PROXY`）统一代理 Yellowstone gRPC、Solana RPC WS 与 OKX WebSocket，方便经香港等出口节点实测。
+- **BSC four.meme WebSocket logs vs 扫块对比**：`evm_logs_bench` 同时运行 `eth_subscribe(logs)` 与 `eth_blockNumber + eth_getLogs` 两条路径，用同一解码器、同一单调时钟输出同一 `TokenCreate` 日志的成对到达延迟、覆盖率以及扫块 RPC 指标。
 
 ---
 
@@ -23,15 +24,18 @@
 | `gmgn_ws_logger` | `src/bin/gmgn_ws_logger.rs` | GMGN 战壕 WebSocket（`trs_ws`）新币订阅与 JSONL 记录器 |
 | `evm_logs_logger` | `src/bin/evm_logs_logger.rs` | 通用 EVM logs 监听器（`--launchpad` 选择解码器） |
 | `evm_pending_logger` | `src/bin/evm_pending_logger.rs` | 通用 EVM pending 交易监听器（`--launchpad` 选择解码器） |
+| `evm_logs_bench` | `src/bin/evm_logs_bench.rs` | EVM logs WebSocket 订阅 vs HTTP 扫块对比基准（内置 four.meme） |
 | `gmgn`（库模块） | `src/gmgn.rs` | GMGN WebSocket/HTTP 协议、快照解析、新币去重与心跳实现 |
 | `fourmeme`（库模块） | `src/fourmeme.rs` | four.meme `TokenCreate` 日志解码器 |
 | `evm_logs`（库模块） | `src/evm_logs.rs` | 通用 `eth_subscribe(logs)` 订阅、filter 合并、解码器 trait/registry 与输出 |
 | `evm_pending`（库模块） | `src/evm_pending.rs` | 通用 `newPendingTransactions` 订阅、解码器 trait/registry 与输出 |
+| `evm_scan`（库模块） | `src/evm_scan.rs` | 通用 EVM HTTP 区块扫描（`eth_blockNumber` + `eth_getLogs`）与 RPC 指标 |
 | `evm_token`（库模块） | `src/evm_token.rs` | pending/logs 共用的新币信息结构 |
 | `fourmeme_pending`（库模块） | `src/fourmeme_pending.rs` | four.meme `createToken` 解码器与 CREATE2 地址推导 |
 | `pending_decoders`（库模块） | `src/pending_decoders.rs` | pending 内置 launchpad 解码器注册表 |
 | `log_decoders`（库模块） | `src/log_decoders.rs` | logs 内置 launchpad 解码器注册表 |
 | GMGN 协议文档 | `docs/gmgn-trs-ws.md` | `trs_ws` 频道、快照、新币识别、翻译字段与实测结论 |
+| BSC 扫块对比文档 | `docs/bsc-fourmeme-scan-vs-ws.md` | four.meme WebSocket logs vs HTTP 扫块的 100ms/50ms 实测数据、结论与 `eth_getBlockReceipts` 评估 |
 | `pump_geyser.py` | `pump_geyser.py` | 零依赖 Python 备用脚本 |
 | 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`.env.example` | OKX 订阅负载与多节点示例配置（不含任何真实密钥） |
 | 容器化配置 | `Dockerfile`、`docker-compose.yml`、`.dockerignore` | 多阶段构建镜像与一键编排 |
@@ -44,7 +48,7 @@
 # 运行全部单元测试
 cargo test
 
-# 编译 Release 版本（产出 speedtrench、pump_geyser_parser、okx_ws_logger、gmgn_ws_logger、evm_logs_logger、evm_pending_logger）
+# 编译 Release 版本（产出 speedtrench、pump_geyser_parser、okx_ws_logger、gmgn_ws_logger、evm_logs_logger、evm_pending_logger、evm_logs_bench）
 cargo build --release
 ```
 
@@ -448,9 +452,40 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 
 ---
 
+## 5.3 BSC four.meme：WebSocket 订阅 log vs 扫块对比 (`evm_logs_bench`)
+
+`evm_logs_bench` 在同一个进程里并行运行两条路径，比较同一 four.meme `TokenCreate` 日志的到达时间：
+
+- `fourmeme:logs`：标准 Ethereum WebSocket JSON-RPC `eth_subscribe("logs")`，复用 WebSocket 订阅、重连与解码逻辑；
+- `fourmeme:scan`：HTTP 轮询 `eth_blockNumber`，发现新块后逐块调用 `eth_getLogs`，再通过同一个 `LogDecoderRegistry` / four.meme decoder 解码。
+
+```bash
+./target/release/evm_logs_bench \
+  --rpc-url https://bsc-rpc.publicnode.com \
+  --ws-url wss://bsc-rpc.publicnode.com \
+  --launchpad fourmeme \
+  --poll-interval-ms 100 \
+  --duration 300 --grace 5 \
+  --proxy http://127.0.0.1:7890 \
+  --summary-out logs/bsc_fourmeme_scan_summary.json
+```
+
+行为与解释：
+
+- 先建立 WebSocket `eth_subscribe(logs)` 并等待订阅被接受，然后抓取当前区块作为 `start_block`；只有编号大于 `start_block` 的块才会计入，避免把启动前/建连期的事件混入比较。
+- 扫块路径的到达时间包含 **轮询间隔 + `eth_blockNumber` RTT + `eth_getLogs` RTT + 解码**；WebSocket 路径包含订阅推送与解码。
+- 报告中 `fourmeme:scan - fourmeme:logs` 为 `B - A`（A = `fourmeme:logs`，B = `fourmeme:scan`）：**正值表示 WebSocket logs 更早，负值表示扫块更早**。
+- 结束后先进入 `--grace` 秒的尾部观察期：只接受已见过 token 的迟到事件，不再接受全新 token。
+- `--summary-out` 输出标准 `sources` / `pairwise` / `tokens` 字段，并额外包含 `block_scan`：`polls`、`blocks_scanned`、`blocks_with_logs`、`logs_returned`、`events_decoded`、`rpc_errors`，以及 `eth_blockNumber` / `eth_getLogs` 的平均、最小、最大 RPC 耗时。
+- PublicNode 等公共节点的 HTTP 后端可能出现 `eth_blockNumber` 已到 N、但 `eth_getLogs` 尚未切到 N 的短暂不一致；扫描器会记录 `rpc_errors` 并对同一块重试，而不是跳过该块。
+- `--poll-interval-ms` 默认 `100`；`--duration` 默认 `300` 秒；`--duration 0` 表示一直运行到 Ctrl+C；`--log-path` 默认 `logs/evm_logs_bench.jsonl`（两条路径的解码事件都会写入），`--no-log-file` 可关闭。
+- 100ms 与 50ms 轮询的两轮实测数据、结论以及 `eth_getBlockReceipts` 的性能评估记录在 [docs/bsc-fourmeme-scan-vs-ws.md](docs/bsc-fourmeme-scan-vs-ws.md)。
+
+---
+
 ## 6. Docker / Docker Compose 快速运行
 
-仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger`、`evm_logs_logger`、`evm_pending_logger` 六个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
+仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger`、`evm_logs_logger`、`evm_pending_logger`、`evm_logs_bench` 七个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
 
 ### Git `pre-push` Docker 校验钩子
 

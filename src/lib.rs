@@ -1,5 +1,6 @@
 pub mod evm_logs;
 pub mod evm_pending;
+pub mod evm_scan;
 pub mod evm_token;
 pub mod fourmeme;
 pub mod fourmeme_pending;
